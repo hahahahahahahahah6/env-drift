@@ -71,7 +71,36 @@ class AuditTests(unittest.TestCase):
     def test_other_dotenv_unread(self):
         self.write('.env.local', 'FORBIDDEN')
         with patch.object(Path, 'read_text', side_effect=AssertionError('read')):
-            self.assertEqual(audit(self.root)['verdict'], 'PASS')
+            self.assertEqual(audit(self.root)['per_kind']['committed-env-file'], 1)
+
+    def test_dotenv_names_and_read_guard(self):
+        for name in ('.env', 'nested/.env.production', 'nested/.env.local',
+                     'nested/.env.example', 'nested/.env.sample', 'nested/.env.dist',
+                     'nested/.env.template', '.envrc'):
+            self.write(name, 'SECRET_VALUE')
+        with patch.object(Path, 'read_text', side_effect=AssertionError('unexpected read')):
+            result = audit(self.root)
+        self.assertEqual({f['claim'] for f in result['findings']},
+                         {'.env', 'nested/.env.production', 'nested/.env.local'})
+        self.assertNotIn('SECRET_VALUE', json.dumps(result))
+
+    def test_bare_example_declarations(self):
+        self.write('.env.example', 'APP_KEY\nexport OTHER_KEY  \ninvalid words\n# COMMENT\n')
+        self.write('app.py', 'getenv("APP_KEY"); environ.get("OTHER_KEY")')
+        self.assertEqual(audit(self.root)['verdict'], 'PASS')
+
+    def test_docker_multiple_and_continuation(self):
+        self.write('.env.example', 'AA\nBB\nCC\nDD\n')
+        self.write('app.py', '; '.join('getenv("%s")' % x for x in ('AA', 'BB', 'CC', 'DD')))
+        self.write('Dockerfile', 'env AA="x y" BB=2 \\\n CC=3\nENV DD value words\n')
+        self.assertEqual(audit(self.root)['verdict'], 'PASS')
+
+    def test_ci_contexts_and_inline_env(self):
+        self.write('.env.example', 'AA\nBB\nCC\nDD\nEE\n')
+        self.write('app.py', '; '.join('getenv("%s")' % x for x in ('AA', 'BB', 'CC', 'DD')))
+        self.write('.github/workflows/a.yml', "env: {CC: x, DD: y}\na: ${{ secrets['AA'] }}\nb: ${{ secrets[\"BB\"] }}\nc: ${{ vars.EE }}\nd: ${{ vars['UNUSED'] }}\n")
+        result = audit(self.root)
+        self.assertEqual(result['verdict'], 'PASS')
 
     def test_example_priority(self):
         self.write('.env.example', 'APP_KEY=x')
@@ -221,6 +250,19 @@ def pattern_test(suffix, source, expected=True):
 
 for index, (suffix, source, expected) in enumerate([
     ('.py', 'os.getenv("APP_KEY")', True),
+    ('.py', 'getenv("APP_KEY")', True),
+    ('.py', 'environ["APP_KEY"]', True),
+    ('.py', 'environ.get("APP_KEY")', True),
+    ('.py', 'obj.getenv("APP_KEY")', False),
+    ('.py', 'obj. getenv("APP_KEY")', False),
+    ('.py', 'x.environ["APP_KEY"]', False),
+    ('.PY', 'getenv("APP_KEY")', True),
+    ('.JS', 'process.env.APP_KEY', True),
+    ('.mts', 'process.env.APP_KEY', True),
+    ('.cts', 'process.env.APP_KEY', True),
+    ('.go', 'os.LookupEnv("APP_KEY")', True),
+    ('.rs', 'env::var_os("APP_KEY")', True),
+    ('.rs', 'std::env::var_os("APP_KEY")', True),
     ('.py', "os.environ['APP_KEY']", True),
     ('.py', 'os.environ.get("APP_KEY", "fallback")', True),
     ('.js', 'process.env.APP_KEY', True),
