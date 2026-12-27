@@ -1,9 +1,9 @@
-# env-drift 0.1.0
+# env-drift 0.2.0
 
 An offline, deterministic environment-variable contract auditor for Python 3.9+.
 Runtime uses only the standard library: no network, LLM, keys, subprocesses,
 code execution, or login. It never opens `.env` for content and never reports
-variable values. It checks `.env` filename presence using filesystem traversal.
+variable values. It checks `.env` and `.env.*` filename presence using filesystem traversal.
 Only the first root `.env.example`, `.env.sample`, or `.env.dist` is read as
 an explicitly designated example; all other `.env*` content is skipped.
 
@@ -35,34 +35,43 @@ An empty repo passes with a note.
 
 | Kind | Severity | Meaning |
 | --- | --- | --- |
-| committed-env-file | HIGH | `.env` exists; verify it is gitignored and contains no real secrets. The tool did not read it. |
+| committed-env-file | HIGH | `.env` or `.env.*` exists at any depth, excluding `.env.example`, `.env.sample`, `.env.dist`, and `.env.template` basenames; verify it is gitignored and contains no real secrets. The tool did not read it. `.envrc` is excluded. |
 | undocumented-var | HIGH | Code name absent from an existing example. |
 | missing-example | MEDIUM | Code references exist with no root example (one repo-level finding). |
 | stale-example-var | MEDIUM | Example name unused by code, CI, and Docker ENV. |
 | stale-ci-secret | MEDIUM | CI secret name unused by code. |
 | unset-in-ci | MEDIUM | With a workflow or Dockerfile present, code name absent from CI/Docker sources. |
 
-Python `os.getenv`, `os.environ[...]`, `os.environ.get`, JS/TS `process.env.X`
-and `process.env["X"]`, Go `os.Getenv`, and Rust `env::var` / `std::env::var`
-are recognized with literal ALL-CAPS names of at least two characters,
-including digits/underscores. Example parsing reads `KEY=` and `export KEY=`
-names only; blanks, comments, and nonassignment lines are ignored. Values,
+Python `os.getenv`, `os.environ[...]`, `os.environ.get` and their bare
+`getenv` / `environ` forms, JS/TS `process.env.X` and `process.env["X"]`,
+Go `os.Getenv` / `os.LookupEnv`, and Rust `env::var` / `env::var_os`
+(with optional `std::`) are recognized with literal ALL-CAPS names of at
+least two characters, including digits/underscores. Python bare forms do not
+match attributes on other objects. JS/TS includes `.js`, `.jsx`, `.ts`,
+`.tsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`; source suffix matching ignores
+case. Example parsing reads `KEY`, `KEY=`, `export KEY`, and `export KEY=`
+names; blanks, comments, and other nonassignment lines are ignored. Values,
 including quoted values, are not interpreted.
 
-CI scans root `.github/workflows/*.yml` and `*.yaml` for `secrets.NAME` and
-uppercase keys in indented `env:` sections. Secret names and environment names
-share a namespace in the stale-secret check. Root `Dockerfile` and
-`Dockerfile.*` supply the first key on each `ENV KEY ...` / `ENV KEY=...` line.
+CI scans root `.github/workflows/*.yml` and `*.yaml` for `secrets.NAME`,
+`secrets['NAME']`, `vars.NAME`, `vars['NAME']`, uppercase keys in indented
+`env:` sections, and inline `env: {KEY: value, OTHER: value}` mappings. Both
+quote styles work for bracket contexts. Secrets and vars supply names, but
+only secrets produce stale-ci-secret findings. Secret names and environment
+names share a namespace in the stale-secret check. Root `Dockerfile` and
+`Dockerfile.*` supply all keys in `ENV KEY=value` pairs, including quoted
+values and backslash continuations; legacy `ENV KEY value` supplies only KEY.
+Docker instructions are case-insensitive.
 Traversal skips `.git`, `node_modules`, `dist`, `__pycache__`, `.venv`, `venv`,
 symlink directories, and symlink source files. No git command is invoked.
 
 These are patterns, not semantic judgement. A finding means “check this claim”.
 Dynamic access via getattr, f-strings, constructed names, shell `${VAR}`
 expansion, and config libraries reading env indirectly is not seen. Comments
-and string literals containing complete patterns may be counted. CI scanning
-is a line heuristic, not YAML parsing; nested `env:` blocks may be missed or
-over-matched. `unset-in-ci` flags legitimate deploy-time/runtime-set variables:
-check, don't auto-fix. A `.env` file's presence proves neither that it is
+and string literals containing complete patterns may be counted. CI scanning is a line heuristic, not YAML parsing; complex inline mappings and
+nested `env:` blocks may be missed or over-matched. Docker parsing is also a
+heuristic and does not evaluate expansion or alternate escape directives. `unset-in-ci` flags legitimate deploy-time/runtime-set variables:
+check, don't auto-fix. A flagged file's presence proves neither that it is
 committed nor that it contains secrets; check git status yourself. Existence
 says nothing about correctness of values.
 
