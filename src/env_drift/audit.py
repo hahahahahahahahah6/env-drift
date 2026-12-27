@@ -2,21 +2,22 @@
 import fnmatch
 import os
 import re
+import shlex
 from collections import Counter
 from pathlib import Path
 
 SKIP = {".git", "node_modules", "dist", "__pycache__", ".venv", "venv"}
 NAME = r"[A-Z_][A-Z0-9_]+"
 PATTERNS = {
-    ".py": [r"\bos\s*\.\s*getenv\s*\(\s*(['\"])(" + NAME + r")\1",
-            r"\bos\s*\.\s*environ\s*\[\s*(['\"])(" + NAME + r")\1\s*\]",
-            r"\bos\s*\.\s*environ\s*\.\s*get\s*\(\s*(['\"])(" + NAME + r")\1"],
-    ".go": [r"\bos\.Getenv\s*\(\s*(['\"])(" + NAME + r")\1"],
-    ".rs": [r"\b(?:std::)?env::var\s*\(\s*(['\"])(" + NAME + r")\1"],
+    ".py": [r"(?<![\w.])(?:os\s*\.\s*)?getenv\s*\(\s*(['\"])(" + NAME + r")\1",
+            r"(?<![\w.])(?:os\s*\.\s*)?environ\s*\[\s*(['\"])(" + NAME + r")\1\s*\]",
+            r"(?<![\w.])(?:os\s*\.\s*)?environ\s*\.\s*get\s*\(\s*(['\"])(" + NAME + r")\1"],
+    ".go": [r"\bos\.(?:Getenv|LookupEnv)\s*\(\s*(['\"])(" + NAME + r")\1"],
+    ".rs": [r"\b(?:std::)?env::(?:var|var_os)\s*\(\s*(['\"])(" + NAME + r")\1"],
 }
 JS = [r"\bprocess\.env\.(" + NAME + r")(?![A-Za-z0-9_$])",
       r"\bprocess\.env\[\s*(['\"])(" + NAME + r")\1\s*\]"]
-for suffix in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
+for suffix in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"):
     PATTERNS[suffix] = JS
 KINDS = {"committed-env-file": "HIGH", "undocumented-var": "HIGH",
          "missing-example": "MEDIUM", "stale-example-var": "MEDIUM",
@@ -65,7 +66,7 @@ def audit(repo=".", ignore=(), fail_on="high", cap=500):
         for name in sorted(files):
             path = Path(folder)/name
             relative = path.relative_to(root).as_posix()
-            if name == ".env":
+            if (name == ".env" or name.startswith(".env.")) and name not in {".env.example", ".env.sample", ".env.dist", ".env.template"}:
                 add(relative, 0, "committed-env-file", relative,
                     "Verify it is gitignored and contains no real secrets; the tool did not read it.")
                 continue
@@ -74,24 +75,37 @@ def audit(repo=".", ignore=(), fail_on="high", cap=500):
             if name.startswith(".env"):
                 if relative == example:
                     for line, text in enumerate(read(path), 1):
-                        match = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", text)
+                        match = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*=|\s*$)", text)
                         if match:
                             examples.append((match[1], relative, line))
                 continue
             is_ci = path.parent == root/".github"/"workflows" and path.suffix in (".yml", ".yaml")
             is_docker = path.parent == root and (name == "Dockerfile" or name.startswith("Dockerfile."))
-            patterns = PATTERNS.get(path.suffix, ())
+            patterns = PATTERNS.get(path.suffix.lower(), ())
             if not (is_ci or is_docker or patterns):
                 continue
             infrastructure = infrastructure or is_ci or is_docker
             env_indent = None
-            for line, text in enumerate(read(path), 1):
+            lines = read(path)
+            docker_pending = ""
+            for line, text in enumerate(lines, 1):
                 for pattern in patterns:
                     for match in re.finditer(pattern, text):
+                        if path.suffix.lower() == ".py" and re.search(r"\.\s*$", text[:match.start()]):
+                            continue
                         refs.append((match[match.lastindex], relative, line))
                 if is_ci:
                     for match in re.finditer(r"\bsecrets\.([A-Z_][A-Z0-9_]*)(?![A-Za-z0-9_])", text):
                         secrets.append((match[1], relative, line))
+                    for match in re.finditer(r"\b(secrets|vars)(?:\.([A-Z_][A-Z0-9_]*)(?![A-Za-z0-9_])|\[\s*['\"]([A-Z_][A-Z0-9_]*)['\"]\s*\])", text):
+                        name_found = match[2] or match[3]
+                        if match[1] == "vars":
+                            ci_env.add(name_found)
+                        elif match[3]:
+                            secrets.append((name_found, relative, line))
+                    inline = re.search(r"(?:^|\s)(?:-\s+)?env:\s*\{([^}]*)\}", text)
+                    if inline:
+                        ci_env.update(re.findall(r"(?:^|,)\s*([A-Z_][A-Z0-9_]*)\s*:", inline[1]))
                     if text.strip() and not text.lstrip().startswith("#"):
                         indent = len(text) - len(text.lstrip())
                         if env_indent is not None and indent <= env_indent:
@@ -103,9 +117,28 @@ def audit(repo=".", ignore=(), fail_on="high", cap=500):
                             if match:
                                 ci_env.add(match[1])
                 if is_docker:
-                    match = re.match(r"^\s*ENV\s+([A-Za-z_][A-Za-z0-9_]*)(?=\s|=|$)", text)
-                    if match:
-                        docker.add(match[1])
+                    if docker_pending:
+                        docker_pending += " " + text.strip()
+                    elif re.match(r"^\s*ENV\s+", text, re.IGNORECASE):
+                        docker_pending = text.strip()
+                    else:
+                        continue
+                    if docker_pending.rstrip().endswith("\\"):
+                        docker_pending = docker_pending.rstrip()[:-1]
+                        continue
+                    try:
+                        parts = shlex.split(docker_pending, comments=True)
+                    except ValueError:
+                        parts = []
+                    if len(parts) > 1:
+                        if "=" in parts[1]:
+                            for part in parts[1:]:
+                                match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", part)
+                                if match:
+                                    docker.add(match[1])
+                        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", parts[1]):
+                            docker.add(parts[1])
+                    docker_pending = ""
     code_names = {r[0] for r in refs}
     example_names = {r[0] for r in examples}
     supplied = ci_env | docker | {r[0] for r in secrets}
